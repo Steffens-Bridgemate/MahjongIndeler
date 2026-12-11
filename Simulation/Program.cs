@@ -19,7 +19,14 @@ using Tsump.Services;
 // Usage: dotnet run [export.json]   (plain or base64-encoded app export)
 //        dotnet run export.json --regen out.json | --regen2 out.json
 //        dotnet run --chain <outDir> <runs> <round1.json> <round2.json> ...
+// Add --no-lookahead to any mode to switch off the first-hanchan look-ahead (for comparison).
 // ═══════════════════════════════════════════════════════════════════════════
+
+if (args.Contains("--no-lookahead"))
+{
+    Export.Options = new AssignmentOptions { LookAheadToSecondHanchan = false };
+    args = args.Where(a => a != "--no-lookahead").ToArray();
+}
 
 if (args.Length > 0 && args[0] == "--chain")
 {
@@ -940,6 +947,9 @@ static class Export
 {
     static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
 
+    /// <summary>null = the app's defaults.</summary>
+    public static AssignmentOptions? Options;
+
     public static (string Json, ExportData Data) Load(string path)
     {
         var raw = File.ReadAllText(path);
@@ -971,7 +981,7 @@ static class Export
         Session s, Guid id, List<Session> earlier, Dictionary<Guid, AssignmentMember> members, Random rng) =>
         TableAssignmentCore.Assign(
             s.PresentMemberIds, earlier.Select(ToCore).ToList(), members,
-            id, s.Date, s.ExcludeFromOptimization, rng);
+            id, s.Date, s.ExcludeFromOptimization, rng, Options);
 
     public static System.Text.Json.Nodes.JsonArray BuildTablesArray(List<List<Guid>> tables)
     {

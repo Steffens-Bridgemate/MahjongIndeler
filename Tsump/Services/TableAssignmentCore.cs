@@ -35,6 +35,13 @@ public sealed record AssignmentOptions
     public int NewcomerHanchans { get; init; } = 2;
 
     public double SameDayRepeatPenalty { get; init; } = 10.0;
+
+    /// <summary>When drawing the first hanchan of a date, also consider the hanchan that will
+    /// follow it with the same players. Without this, two players who share a table of four in the
+    /// first hanchan can both come due for a 3-player seat in the second and land at the same
+    /// table of three — an avoidable repeat on about one two-hanchan evening in ten. Harmless
+    /// when no second hanchan follows: it only chooses between first-hanchan seatings.</summary>
+    public bool LookAheadToSecondHanchan { get; init; } = true;
 }
 
 /// <summary>One player's 3-player-table account over a set of hanchans.</summary>
@@ -168,6 +175,8 @@ public static class TableAssignmentCore
     ///    before, and newcomers in their first hanchans.
     /// 2. Who sits with whom: minimal meeting cost, searched jointly with the choice among
     ///    candidates whose balance is within the tolerance of the cutoff.
+    /// 3. First hanchan of a date: among the seatings found, prefer one after which the second
+    ///    hanchan can be drawn without same-evening repeats.
     /// </summary>
     public static List<List<Guid>> Assign(
         IReadOnlyList<Guid> presentPlayerIds,
@@ -264,8 +273,7 @@ public static class TableAssignmentCore
             }
         }
 
-        List<int[]>? best = null;
-        var bestScore = double.MaxValue;
+        var candidates = new List<(double Score, List<int[]> Tables)>();
         for (int restart = 0; restart < Math.Max(1, options.Restarts); restart++)
         {
             List<int> threePool;
@@ -289,15 +297,77 @@ public static class TableAssignmentCore
             tables.AddRange(FormTablesGreedy(fourPool, 4, cost, rng));
             ImproveBySwaps(tables, cost, inBand, balance);
 
-            var score = Score(tables, cost, balance);
-            if (score < bestScore)
+            candidates.Add((Score(tables, cost, balance), tables));
+        }
+
+        candidates.Sort((a, b) => a.Score.CompareTo(b.Score));
+        var best = candidates[0].Tables;
+
+        // Only layouts with 3-player tables need the look-ahead: every avoidable same-evening
+        // repeat seen in replays was a pair from one table of four meeting again at a table of
+        // three. And only for the first hanchan of the date — once another one exists, the
+        // same-day penalty in the cost matrix already does the job.
+        if (options.LookAheadToSecondHanchan && slots > 0 && currentDay.HasValue
+            && !others.Any(s => s.Date.Date == currentDay.Value && s.Tables.Count > 0))
+        {
+            var bestTotal = double.MaxValue;
+            foreach (var (score, tables) in candidates)
             {
-                bestScore = score;
-                best = tables;
+                // Sorted by score and the look-ahead can only add to it, so once a candidate's
+                // own score reaches the best total nothing further can win. In the usual case
+                // that is right after the first candidate turns out to need no repeats.
+                if (score >= bestTotal)
+                    break;
+
+                var repeats = RepeatsInSecondHanchan(
+                    tables, presentPlayerIds, index, others, members, currentDay.Value, currentDateExcluded, rng, options);
+                var total = score + options.SameDayRepeatPenalty * repeats;
+                if (total < bestTotal)
+                {
+                    bestTotal = total;
+                    best = tables;
+                }
             }
         }
 
-        return ToGuids(best!, presentPlayerIds);
+        return ToGuids(best, presentPlayerIds);
+    }
+
+    /// <summary>Draws the hanchan that would follow <paramref name="firstHanchan"/> with the same
+    /// players — by this same algorithm, so every rule applies as it really will — and counts the
+    /// pairs that would share a table in both. Late arrivals and early leavers make the real
+    /// second hanchan differ; the look-ahead is then a good guess instead of a guarantee.</summary>
+    private static int RepeatsInSecondHanchan(
+        List<int[]> firstHanchan, IReadOnlyList<Guid> presentPlayerIds, Dictionary<Guid, int> index,
+        List<AssignmentHanchan> others, IReadOnlyDictionary<Guid, AssignmentMember> members,
+        DateTime currentDay, bool currentDateExcluded, Random rng, AssignmentOptions options)
+    {
+        var n = presentPlayerIds.Count;
+        var together = new bool[n, n];
+        foreach (var table in firstHanchan)
+            for (int a = 0; a < table.Length; a++)
+                for (int b = a + 1; b < table.Length; b++)
+                    together[table[a], table[b]] = together[table[b], table[a]] = true;
+
+        // Finalized, because that is what a stored hanchan is by the time the next one is drawn
+        // and the "never twice in a row" rule only looks at finalized ones.
+        var first = new AssignmentHanchan(
+            Guid.NewGuid(), currentDay, null, presentPlayerIds,
+            firstHanchan.Select(t => new AssignmentTable(t.Select(i => presentPlayerIds[i]).ToList(), t.Length)).ToList(),
+            IsFinalized: true, currentDateExcluded);
+
+        var second = Assign(
+            presentPlayerIds, others.Append(first).ToList(), members,
+            null, currentDay, currentDateExcluded, rng,
+            options with { LookAheadToSecondHanchan = false });
+
+        var repeats = 0;
+        foreach (var table in second)
+            for (int a = 0; a < table.Count; a++)
+                for (int b = a + 1; b < table.Count; b++)
+                    if (together[index[table[a]], index[table[b]]])
+                        repeats++;
+        return repeats;
     }
 
     private static List<List<Guid>> ToGuids(List<int[]> tables, IReadOnlyList<Guid> ids) =>
