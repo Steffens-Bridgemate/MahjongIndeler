@@ -17,9 +17,12 @@ public record ThreePlayerCarryOver(
 
 /// <summary>What <see cref="ClubDataService.StartNewRoundAsync"/> is about to do to the roster.
 /// Computed up front so the Settings page can show it before the user commits.</summary>
+/// <param name="NewCompetition">A new competition instead of a new round: the 3-player standing
+/// is not carried over, so every <see cref="ThreePlayerCarryOver.Value"/> is 0.</param>
 public record NewRoundPlan(
     IReadOnlyList<Member> RemovedMembers,
-    IReadOnlyList<ThreePlayerCarryOver> ThreePlayerCarryOvers)
+    IReadOnlyList<ThreePlayerCarryOver> ThreePlayerCarryOvers,
+    bool NewCompetition = false)
 {
     /// <summary>Members who sat at 3-player tables more than their share: they start the new
     /// round further back in the queue.</summary>
@@ -95,18 +98,18 @@ public class ClubDataService
     /// <summary>What starting a new round would do to the roster: which members disappear, and what
     /// head start each survivor carries into the new round. Read-only — the Settings page shows this
     /// as the preview, and <see cref="StartNewRoundAsync"/> recomputes it to do the same for real.</summary>
-    public async Task<NewRoundPlan> BuildNewRoundPlanAsync()
+    public async Task<NewRoundPlan> BuildNewRoundPlanAsync(bool newCompetition = false)
     {
-        return BuildNewRoundPlan(await _members.GetAllAsync(), await _sessions.GetAllAsync());
+        return BuildNewRoundPlan(await _members.GetAllAsync(), await _sessions.GetAllAsync(), newCompetition);
     }
 
-    private static NewRoundPlan BuildNewRoundPlan(List<Member> members, List<Hanchan> sessions)
+    private static NewRoundPlan BuildNewRoundPlan(List<Member> members, List<Hanchan> sessions, bool newCompetition)
     {
         var removed = members.Where(m => !m.IsActive).OrderBy(m => m.Name).ToList();
         var retained = members.Where(m => m.IsActive).ToList();
 
         if (retained.Count == 0)
-            return new NewRoundPlan(removed, Array.Empty<ThreePlayerCarryOver>());
+            return new NewRoundPlan(removed, Array.Empty<ThreePlayerCarryOver>(), newCompetition);
 
         // The carry-over is the quantity the assignment algorithm itself ranks on, in the unit it
         // is added back in (tables), so the wipe keeps the standing instead of forgetting it.
@@ -119,27 +122,32 @@ public class ClubDataService
             .Select(m =>
             {
                 var c = carried[m.Id];
+                // A new competition wipes the 3-player standing — the balance and "never twice in
+                // a row" — but not the hanchan count: that is about the person, and someone who
+                // has played for years does not become a newcomer because a competition starts.
                 return new ThreePlayerCarryOver(
                     m.Id, m.Name, c.ThreeTables, c.Attended, c.Expected, c.CarriedIn,
-                    c.Value, c.HanchansBeforeRound, c.LastHanchanWasThreePlayer);
+                    newCompetition ? 0 : c.Value, c.HanchansBeforeRound,
+                    !newCompetition && c.LastHanchanWasThreePlayer);
             })
             .OrderByDescending(c => c.Value)
             .ThenBy(c => c.Name)
             .ToList();
 
-        return new NewRoundPlan(removed, carryOvers);
+        return new NewRoundPlan(removed, carryOvers, newCompetition);
     }
 
     /// <summary>Starts a new competition round: exports the current data as a backup, renames the
     /// competition period, drops the inactive members, rewrites what every remaining member carries
     /// into the new round from <see cref="BuildNewRoundPlanAsync"/>, and clears every hanchan and
     /// tournament. Returns the backup's filename. The export runs first and everything after it is
-    /// irreversible — that file is the only way back.</summary>
-    public async Task<string> StartNewRoundAsync(string roundName)
+    /// irreversible — that file is the only way back. With <paramref name="newCompetition"/> the
+    /// same happens, except that nobody carries a 3-player standing into it.</summary>
+    public async Task<string> StartNewRoundAsync(string roundName, bool newCompetition = false)
     {
         var settings = await _settings.GetAsync();
         var members = await _members.GetAllAsync();
-        var plan = BuildNewRoundPlan(members, await _sessions.GetAllAsync());
+        var plan = BuildNewRoundPlan(members, await _sessions.GetAllAsync(), newCompetition);
 
         // Named after the round that is *ending* — it holds that round's last known state.
         var outgoing = string.IsNullOrWhiteSpace(settings.CompetitionPeriod)

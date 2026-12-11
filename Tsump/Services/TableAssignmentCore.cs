@@ -42,6 +42,14 @@ public sealed record AssignmentOptions
     /// table of three — an avoidable repeat on about one two-hanchan evening in ten. Harmless
     /// when no second hanchan follows: it only chooses between first-hanchan seatings.</summary>
     public bool LookAheadToSecondHanchan { get; init; } = true;
+
+    /// <summary>When a later hanchan of a date still ends up with two players meeting again that
+    /// evening, retry with a wider tolerance, so that someone slightly less due takes the 3-player
+    /// seat instead. The club treats meeting twice in one evening as worse than a turn taken a
+    /// little early (which the balance pays back anyway). Needed where the look-ahead cannot
+    /// help: the rare evening on which no first-hanchan seating works out, and whenever someone
+    /// arrives late or leaves early.</summary>
+    public bool WidenToleranceAgainstSameDayRepeats { get; init; } = true;
 }
 
 /// <summary>One player's 3-player-table account over a set of hanchans.</summary>
@@ -71,6 +79,10 @@ public static class TableAssignmentCore
     // between seatings that are otherwise equally good — e.g. early in a round, when nobody has
     // met anybody yet and the band would otherwise be a lottery.
     private const double BalanceTieBreak = 0.01;
+
+    // Added to the tolerance, one after the other, while a later hanchan of a date still has a
+    // same-evening repeat. Stepwise, so the turn order is bent no further than needed.
+    private static readonly double[] WiderTolerances = { 0.2, 0.5, 1.0 };
 
     public static (int fourPlayerTables, int threePlayerTables) Layout(int playerCount)
     {
@@ -228,7 +240,7 @@ public static class TableAssignmentCore
             newcomer[i] = played < options.NewcomerHanchans;
         }
 
-        var cost = BuildCostMatrix(history, index, attendance, currentDay, options.SameDayRepeatPenalty);
+        var cost = BuildCostMatrix(history, index, attendance, currentDay, options.SameDayRepeatPenalty, out var sameDay);
 
         // 21 players, second hanchan of a date: rearranges the first hanchan so that no pair
         // repeats and nobody plays a 3-player table twice that day — a guarantee the general
@@ -251,56 +263,76 @@ public static class TableAssignmentCore
             .OrderBy(Tier).ThenBy(i => balance[i]).ThenBy(i => tieBreak[i])
             .ToList();
 
-        // The tolerance band: free regulars whose balance is close enough to the cutoff that it
-        // would be arbitrary to tell them apart. Everyone clearly below the cutoff always goes.
-        var must = new List<int>();
-        var band = new List<int>();
-        bool[]? inBand = null;
-        var freeRegulars = order.Count(i => Tier(i) == 0);
-        if (slots > 0 && freeRegulars > slots)
+        // Every seating found for one tolerance, cheapest first.
+        List<(double Score, List<int[]> Tables)> Search(double tolerance)
         {
-            var cutoff = balance[order[slots - 1]];
-            inBand = new bool[n];
-            foreach (var i in order.Take(freeRegulars))
+            // The tolerance band: candidates whose balance is close enough to the cutoff that it would
+            // be arbitrary to tell them apart; which of them go is decided on meeting spread. Everyone
+            // clearly ahead of the cutoff always goes. The band is taken within the group the cutoff
+            // falls in — normally the free regulars, but it can be the blocked or the newcomers when
+            // there are too few free regulars, or everybody on the first evening of a fresh start.
+            // Without a band there, equal balances would be split by lot, and a draw by lot can put
+            // two players at a table of three who already met in the evening's first hanchan.
+            var must = new List<int>();
+            var band = new List<int>();
+            bool[]? inBand = null;
+            if (slots > 0 && slots < n)
             {
-                if (Math.Abs(balance[i] - cutoff) <= options.DutyTolerance + 1e-9)
+                var cutoffTier = Tier(order[slots - 1]);
+                var cutoff = balance[order[slots - 1]];
+                if (Tier(order[slots]) == cutoffTier)
                 {
-                    band.Add(i);
-                    inBand[i] = true;
+                    inBand = new bool[n];
+                    foreach (var i in order)
+                    {
+                        if (Tier(i) < cutoffTier)
+                            must.Add(i);
+                        else if (Tier(i) == cutoffTier)
+                        {
+                            if (Math.Abs(balance[i] - cutoff) <= tolerance + 1e-9)
+                            {
+                                band.Add(i);
+                                inBand[i] = true;
+                            }
+                            else if (balance[i] < cutoff)
+                                must.Add(i);
+                        }
+                    }
                 }
-                else if (balance[i] < cutoff)
-                    must.Add(i);
             }
-        }
 
-        var candidates = new List<(double Score, List<int[]> Tables)>();
-        for (int restart = 0; restart < Math.Max(1, options.Restarts); restart++)
-        {
-            List<int> threePool;
-            if (inBand != null)
+            var candidates = new List<(double Score, List<int[]> Tables)>();
+            for (int restart = 0; restart < Math.Max(1, options.Restarts); restart++)
             {
-                // A different starting pick from the band each time, so the restarts explore
-                // different pools and not only different seatings of the same one.
-                var shuffled = new List<int>(band);
-                Shuffle(shuffled, rng);
-                threePool = must.Concat(shuffled.Take(slots - must.Count)).ToList();
+                List<int> threePool;
+                if (inBand != null)
+                {
+                    // A different starting pick from the band each time, so the restarts explore
+                    // different pools and not only different seatings of the same one.
+                    var shuffled = new List<int>(band);
+                    Shuffle(shuffled, rng);
+                    threePool = must.Concat(shuffled.Take(slots - must.Count)).ToList();
+                }
+                else
+                    threePool = order.Take(slots).ToList();
+
+                var inPool = new bool[n];
+                foreach (var i in threePool)
+                    inPool[i] = true;
+                var fourPool = Enumerable.Range(0, n).Where(i => !inPool[i]).ToList();
+
+                var tables = FormTablesGreedy(threePool, 3, cost, rng);
+                tables.AddRange(FormTablesGreedy(fourPool, 4, cost, rng));
+                ImproveBySwaps(tables, cost, inBand, balance);
+
+                candidates.Add((Score(tables, cost, balance), tables));
             }
-            else
-                threePool = order.Take(slots).ToList();
 
-            var inPool = new bool[n];
-            foreach (var i in threePool)
-                inPool[i] = true;
-            var fourPool = Enumerable.Range(0, n).Where(i => !inPool[i]).ToList();
-
-            var tables = FormTablesGreedy(threePool, 3, cost, rng);
-            tables.AddRange(FormTablesGreedy(fourPool, 4, cost, rng));
-            ImproveBySwaps(tables, cost, inBand, balance);
-
-            candidates.Add((Score(tables, cost, balance), tables));
+            candidates.Sort((a, b) => a.Score.CompareTo(b.Score));
+            return candidates;
         }
 
-        candidates.Sort((a, b) => a.Score.CompareTo(b.Score));
+        var candidates = Search(options.DutyTolerance);
         var best = candidates[0].Tables;
 
         // Only layouts with 3-player tables need the look-ahead: every avoidable same-evening
@@ -326,6 +358,22 @@ public static class TableAssignmentCore
                 {
                     bestTotal = total;
                     best = tables;
+                }
+            }
+        }
+        else if (options.WidenToleranceAgainstSameDayRepeats && slots > 0)
+        {
+            var repeats = SameDayRepeats(best, sameDay);
+            foreach (var extra in WiderTolerances)
+            {
+                if (repeats == 0)
+                    break;
+                var wider = Search(options.DutyTolerance + extra)[0].Tables;
+                var widerRepeats = SameDayRepeats(wider, sameDay);
+                if (widerRepeats < repeats)
+                {
+                    best = wider;
+                    repeats = widerRepeats;
                 }
             }
         }
@@ -359,7 +407,9 @@ public static class TableAssignmentCore
         var second = Assign(
             presentPlayerIds, others.Append(first).ToList(), members,
             null, currentDay, currentDateExcluded, rng,
-            options with { LookAheadToSecondHanchan = false });
+            // Without the widening: the point is to find a first hanchan after which the second
+            // needs no bending of the turn order at all.
+            options with { LookAheadToSecondHanchan = false, WidenToleranceAgainstSameDayRepeats = false });
 
         var repeats = 0;
         foreach (var table in second)
@@ -372,6 +422,17 @@ public static class TableAssignmentCore
 
     private static List<List<Guid>> ToGuids(List<int[]> tables, IReadOnlyList<Guid> ids) =>
         tables.Select(t => t.Select(i => ids[i]).ToList()).ToList();
+
+    private static int SameDayRepeats(List<int[]> tables, bool[,] sameDay)
+    {
+        var repeats = 0;
+        foreach (var table in tables)
+            for (int a = 0; a < table.Length; a++)
+                for (int b = a + 1; b < table.Length; b++)
+                    if (sameDay[table[a], table[b]])
+                        repeats++;
+        return repeats;
+    }
 
     private static bool HadThreePlayerTable(AssignmentHanchan hanchan, Guid id) =>
         hanchan.Tables.Any(t => t.PlayerCount == 3 && t.PlayerIds.Contains(id));
@@ -386,11 +447,11 @@ public static class TableAssignmentCore
     /// </summary>
     private static double[,] BuildCostMatrix(
         List<AssignmentHanchan> history, Dictionary<Guid, int> index, int[] attendance,
-        DateTime? currentDay, double sameDayPenalty)
+        DateTime? currentDay, double sameDayPenalty, out bool[,] sameDay)
     {
         var n = attendance.Length;
         var met = new int[n, n];
-        var sameDay = new bool[n, n];
+        sameDay = new bool[n, n];
         var seated = new List<int>(4);
 
         foreach (var hanchan in history)
