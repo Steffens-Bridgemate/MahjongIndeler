@@ -5,15 +5,15 @@ using Tsump.Models;
 
 namespace Tsump.Services;
 
-/// <summary>One member the new round will keep, and the head start it writes to their record.</summary>
-/// <param name="ThreeCount">3-player tables in the outgoing round, including the member's existing
-/// extra count — the same tally the History page and the assignment algorithm use.</param>
-/// <param name="Value">What <see cref="Member.ExtraThreePlayerTableCount"/> becomes. 0 for most.</param>
+/// <summary>One member the new round will keep, and what it writes to their record.</summary>
+/// <param name="ThreeTables">3-player tables played in the outgoing round.</param>
+/// <param name="Expected">The 3-player tables they would have had at the club's average rate.</param>
+/// <param name="CarriedIn">The head start they entered the outgoing round with.</param>
+/// <param name="Value">What <see cref="Member.ExtraThreePlayerTableCount"/> becomes: the balance
+/// (tables + carried in − expected), rounded and capped.</param>
 public record ThreePlayerCarryOver(
-    Guid MemberId, string Name, double ThreeCount, int SessionsAttended, double Value)
-{
-    public double Ratio => SessionsAttended > 0 ? ThreeCount / SessionsAttended : 0;
-}
+    Guid MemberId, string Name, int ThreeTables, int SessionsAttended, double Expected,
+    double CarriedIn, double Value, int HanchansBeforeRound, bool LastHanchanWasThreePlayer);
 
 /// <summary>What <see cref="ClubDataService.StartNewRoundAsync"/> is about to do to the roster.
 /// Computed up front so the Settings page can show it before the user commits.</summary>
@@ -21,10 +21,14 @@ public record NewRoundPlan(
     IReadOnlyList<Member> RemovedMembers,
     IReadOnlyList<ThreePlayerCarryOver> ThreePlayerCarryOvers)
 {
-    /// <summary>Only the members the reset actually nudges — what the preview needs to show.
-    /// Rounding to whole steps leaves most of the roster at 0, which is the point.</summary>
-    public IReadOnlyList<ThreePlayerCarryOver> Nudged =>
-        ThreePlayerCarryOvers.Where(c => c.Value != 0).ToList();
+    /// <summary>Members who sat at 3-player tables more than their share: they start the new
+    /// round further back in the queue.</summary>
+    public IReadOnlyList<ThreePlayerCarryOver> Ahead =>
+        ThreePlayerCarryOvers.Where(c => c.Value > 0).ToList();
+
+    /// <summary>Members who sat at them less than their share: they start nearer the front.</summary>
+    public IReadOnlyList<ThreePlayerCarryOver> Behind =>
+        ThreePlayerCarryOvers.Where(c => c.Value < 0).OrderBy(c => c.Value).ThenBy(c => c.Name).ToList();
 }
 
 /// <summary>Whole-club operations that span several stores: the backup export and the
@@ -41,13 +45,6 @@ public class ClubDataService
 
     // Deliberately not translated: the backup filename should read the same whoever exported it.
     private const string LastKnownDataSuffix = "Last known data";
-
-    // The carry-over is rounded to whole steps of this size and capped at this magnitude, matching
-    // the member form's own step and range. Rounding hard is deliberate: it leaves most of the
-    // roster at exactly 0 and keeps only the tails, so the field still reads as "nudged" rather
-    // than as a ledger of noise.
-    private const int CarryOverDecimals = 1;
-    private const double CarryOverLimit = 0.5;
 
     public ClubDataService(MemberService members, SessionService sessions, SettingsService settings,
                            TournamentService tournaments, IJSRuntime js)
@@ -108,42 +105,23 @@ public class ClubDataService
         var removed = members.Where(m => !m.IsActive).OrderBy(m => m.Name).ToList();
         var retained = members.Where(m => m.IsActive).ToList();
 
-        // Same basis as the History page's % column and TableAssignmentService: only the sessions
-        // the optimizer counts, and the existing extra count is part of the outgoing tally.
-        var attendance = retained.ToDictionary(m => m.Id, _ => 0);
-        var threeCounts = retained.ToDictionary(m => m.Id, m => m.ExtraThreePlayerTableCount);
-        foreach (var session in sessions.Where(s => !s.ExcludeFromOptimization))
-        {
-            foreach (var id in session.PresentMemberIds)
-                if (attendance.ContainsKey(id)) attendance[id]++;
-
-            foreach (var table in session.Tables.Where(t => t.PlayerCount == 3))
-                foreach (var id in table.PlayerIds)
-                    if (threeCounts.ContainsKey(id)) threeCounts[id]++;
-        }
-
         if (retained.Count == 0)
             return new NewRoundPlan(removed, Array.Empty<ThreePlayerCarryOver>());
 
-        // Carry the exact quantity the assignment algorithm itself ranks on — its post-assignment
-        // ratio (PostAssignmentThreeRatio) — so the wipe preserves the standing it had built up.
-        // Its +1/+1 smoothing is why a member who never played comes out as the *least* attractive
-        // 3-duty candidate rather than the most, which is deliberate and must survive the reset.
-        var standing = retained.ToDictionary(
-            m => m.Id, m => (threeCounts[m.Id] + 1) / (attendance[m.Id] + 1));
-
-        // Centre on the median, not the mean: never-played members sit at 1.0 and drag a mean far
-        // enough up to push most of the roster negative, which would make 0 stop meaning "neutral".
-        var zeroPoint = Median(standing.Values);
+        // The carry-over is the quantity the assignment algorithm itself ranks on, in the unit it
+        // is added back in (tables), so the wipe keeps the standing instead of forgetting it.
+        // Computed by the algorithm's own code — see TableAssignmentCore.ComputeCarryOver.
+        var carried = TableAssignmentCore.ComputeCarryOver(
+            retained.ToDictionary(m => m.Id, TableAssignmentService.ToCore),
+            sessions.Select(TableAssignmentService.ToCore).ToList());
 
         var carryOvers = retained
             .Select(m =>
             {
-                var value = Math.Clamp(
-                    Math.Round(standing[m.Id] - zeroPoint, CarryOverDecimals, MidpointRounding.AwayFromZero),
-                    -CarryOverLimit, CarryOverLimit);
+                var c = carried[m.Id];
                 return new ThreePlayerCarryOver(
-                    m.Id, m.Name, threeCounts[m.Id], attendance[m.Id], value);
+                    m.Id, m.Name, c.ThreeTables, c.Attended, c.Expected, c.CarriedIn,
+                    c.Value, c.HanchansBeforeRound, c.LastHanchanWasThreePlayer);
             })
             .OrderByDescending(c => c.Value)
             .ThenBy(c => c.Name)
@@ -152,17 +130,9 @@ public class ClubDataService
         return new NewRoundPlan(removed, carryOvers);
     }
 
-    private static double Median(IEnumerable<double> values)
-    {
-        var sorted = values.OrderBy(v => v).ToList();
-        if (sorted.Count == 0) return 0;
-        var mid = sorted.Count / 2;
-        return sorted.Count % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-    }
-
     /// <summary>Starts a new competition round: exports the current data as a backup, renames the
-    /// competition period, drops the inactive members, rewrites every remaining member's extra
-    /// 3-player count from <see cref="BuildNewRoundPlanAsync"/>, and clears every hanchan and
+    /// competition period, drops the inactive members, rewrites what every remaining member carries
+    /// into the new round from <see cref="BuildNewRoundPlanAsync"/>, and clears every hanchan and
     /// tournament. Returns the backup's filename. The export runs first and everything after it is
     /// irreversible — that file is the only way back.</summary>
     public async Task<string> StartNewRoundAsync(string roundName)
@@ -180,12 +150,17 @@ public class ClubDataService
         settings.CompetitionPeriod = roundName.Trim();
         await _settings.SaveAsync(settings);
 
-        // Written for every survivor, not just the nudged ones — the outgoing round's own extra
-        // count is spent, so anyone the plan puts at 0 must actually be reset to 0.
-        var values = plan.ThreePlayerCarryOvers.ToDictionary(c => c.MemberId, c => c.Value);
+        // Written for every survivor — the outgoing round's own head start is spent (it is folded
+        // into the new value), so anyone the plan puts at 0 must actually be reset to 0.
+        var carryOvers = plan.ThreePlayerCarryOvers.ToDictionary(c => c.MemberId);
         var retained = members.Where(m => m.IsActive).ToList();
         foreach (var member in retained)
-            member.ExtraThreePlayerTableCount = values.GetValueOrDefault(member.Id, 0);
+        {
+            var carry = carryOvers[member.Id];
+            member.ExtraThreePlayerTableCount = carry.Value;
+            member.HanchansBeforeRound = carry.HanchansBeforeRound;
+            member.LastHanchanWasThreePlayer = carry.LastHanchanWasThreePlayer;
+        }
         await _members.ReplaceAllAsync(retained);
 
         await _sessions.DeleteAllAsync();

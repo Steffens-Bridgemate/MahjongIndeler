@@ -1,34 +1,34 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using Tsump.Services;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Offline analysis of the table-assignment algorithm (TableAssignmentService).
 //
 // Walk-forward replay: every historical session is regenerated from only the
 // history that existed at that moment, RUNS times per algorithm variant.
-// Variants are option sets over one parameterized algorithm, so the historical
-// iterations (OLD/FIXED/TIERED), the current live algorithm and candidate
-// improvements can be compared on identical data.
+// The LIVE variant is the app's own code: TableAssignmentCore.cs is linked into
+// this project, so there is no mirror of it here to keep in step. The other
+// variants are option sets over a parameterized copy of the algorithm as it was
+// up to 2026-12 (post-assignment ratio ranking), kept for comparison on
+// identical data. Their `opt` column measures post-ratio order, which the LIVE
+// algorithm no longer aims for — read its fairness off the --regen / --chain
+// season report instead.
 //
 // Usage: dotnet run [export.json]   (plain or base64-encoded app export)
+//        dotnet run export.json --regen out.json | --regen2 out.json
+//        dotnet run --chain <outDir> <runs> <round1.json> <round2.json> ...
 // ═══════════════════════════════════════════════════════════════════════════
 
+if (args.Length > 0 && args[0] == "--chain")
+{
+    Chain.Run(args[1], int.Parse(args[2]), args.Skip(3).ToList());
+    return;
+}
+
 var path = args.Length > 0 ? args[0] : "testdata.json";
-var raw = File.ReadAllText(path);
-var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-string json;
-try
-{
-    JsonDocument.Parse(raw);
-    json = raw;
-}
-catch (JsonException)
-{
-    // The app's export download can be base64-encoded JSON
-    json = Encoding.UTF8.GetString(Convert.FromBase64String(raw.Trim()));
-}
-var data = JsonSerializer.Deserialize<ExportData>(json, jsonOpts)!;
+var (json, data) = Export.Load(path);
 
 var members = data.Members;
 var nameMap = members.ToDictionary(m => m.Id, m => m.Name);
@@ -43,7 +43,7 @@ Console.WriteLine($"Loaded {members.Count} members, {ordered.Count} sessions " +
 
 // ─── Regen mode: `<input.json> --regen <output.json>` or `--regen2 <output.json>` ───
 // Walk-forward rewrite of every non-excluded session's tables with the LIVE algorithm
-// (post-ratio + tiered selection + swap local search + same-day penalty), each regenerated
+// (TableAssignmentCore), each regenerated
 // session feeding the next one's history. Only the Tables arrays change in the output file
 // (scores are cleared for regenerated sessions); everything else is preserved verbatim,
 // so the result imports straight back into the app.
@@ -55,34 +55,12 @@ var regenFlag = twoHanchans ? regen2Flag : Array.IndexOf(args, "--regen");
 if (regenFlag >= 0)
 {
     var outPath = args[regenFlag + 1];
-    // Mirrors the live service; pass --linear to A/B against the pre-convex cost
-    var convex = Array.IndexOf(args, "--linear") < 0;
-    var live = new Options(PostRatio: true, Sel: Selection.Tiered, Attempts: 5, TrueCoAtt: false, Swap: true, SameDayPenalty: 10, ConvexCost: convex, ExhaustiveTier: true);
+    var coreMembers = Export.ToCore(members);
     var doc = System.Text.Json.Nodes.JsonNode.Parse(json)!;
     var sessionsNode = (System.Text.Json.Nodes.JsonArray)doc["Sessions"]!;
 
     var working = new List<Session>();
     var regeneratedCount = 0;
-
-    static System.Text.Json.Nodes.JsonArray BuildTablesArray(List<List<Guid>> tables)
-    {
-        var tablesArr = new System.Text.Json.Nodes.JsonArray();
-        var tableNumber = 1;
-        foreach (var g in tables)
-        {
-            var ids = new System.Text.Json.Nodes.JsonArray();
-            foreach (var id in g) ids.Add(id.ToString());
-            tablesArr.Add(new System.Text.Json.Nodes.JsonObject
-            {
-                ["TableNumber"] = tableNumber++,
-                ["PlayerIds"] = ids,
-                ["PlayerCount"] = g.Count,
-                ["Score"] = null,
-                ["Scanned"] = false,
-            });
-        }
-        return tablesArr;
-    }
 
     foreach (var s in ordered)
     {
@@ -92,24 +70,18 @@ if (regenFlag >= 0)
             continue;
         }
 
-        List<Session> HistoryFor() => working
-            .Where(h => h.Date.Date == s.Date.Date || !h.ExcludeFromOptimization)
-            .ToList();
-
-        var sim = new Sim(s.PresentMemberIds, HistoryFor(), extraCounts, s.Date.Date);
-        var tables = sim.Run(live);
+        var tables = Export.Assign(s, s.Id, working, coreMembers, Random.Shared);
         working.Add(s with { Tables = tables.Select((g, i) => new Table(i + 1, g)).ToList() });
         regeneratedCount++;
 
         var node = sessionsNode.First(n => Guid.Parse((string)n!["Id"]!) == s.Id)!;
-        node["Tables"] = BuildTablesArray(tables);
+        node["Tables"] = Export.BuildTablesArray(tables);
 
         if (twoHanchans)
         {
             // Second hanchan of the evening: same attendance, generated with hanchan 1 in history
-            var sim2 = new Sim(s.PresentMemberIds, HistoryFor(), extraCounts, s.Date.Date);
-            var tables2 = sim2.Run(live);
             var h2Id = Guid.NewGuid();
+            var tables2 = Export.Assign(s, h2Id, working, coreMembers, Random.Shared);
             var h2Start = (s.StartTime ?? TimeSpan.Zero) + TimeSpan.FromMinutes(90);
             working.Add(s with
             {
@@ -121,7 +93,7 @@ if (regenFlag >= 0)
             var node2 = node.DeepClone();
             node2["Id"] = h2Id.ToString();
             node2["StartTime"] = h2Start.ToString(@"hh\:mm\:ss");
-            node2["Tables"] = BuildTablesArray(tables2);
+            node2["Tables"] = Export.BuildTablesArray(tables2);
             sessionsNode.Insert(sessionsNode.IndexOf(node) + 1, node2);
         }
     }
@@ -155,29 +127,31 @@ if (regenFlag >= 0)
     var (origRepeats, origMax, origSameDay, origMet3, origMet4) = SeasonStats(ordered);
     var (newRepeats, newMax, newSameDay, newMet3, newMet4) = SeasonStats(working);
     Console.WriteLine($"Regenerated {regeneratedCount} of {ordered.Count} sessions" +
-                      $"{(twoHanchans ? $" (+{regeneratedCount} second hanchans)" : "")}" +
-                      $"{(convex ? "" : " [linear cost]")} -> {outPath}");
+                      $"{(twoHanchans ? $" (+{regeneratedCount} second hanchans)" : "")} -> {outPath}");
     Console.WriteLine($"  pairs that met 2+ times over the season: {origRepeats} -> {newRepeats}");
     Console.WriteLine($"  pairs at exactly 3 / at 4+ meetings:     {origMet3} / {origMet4} -> {newMet3} / {newMet4}");
     Console.WriteLine($"  max meetings of any pair:                {origMax} -> {newMax}");
     Console.WriteLine($"  same-day repeat pairs (whole season):    {origSameDay} -> {newSameDay}");
+    Console.WriteLine("  3-player tables, original:    " + SeasonReport.Describe(ordered, coreMembers));
+    Console.WriteLine("  3-player tables, regenerated: " + SeasonReport.Describe(working, coreMembers));
     return;
 }
 
 const int Runs = 100;
 
-var variants = new (string Name, Options O)[]
+var variants = new (string Name, Options? O)[]
 {
     ("OLD       pre-ratio, simple take, 1 attempt",   new Options(PostRatio: false, Sel: Selection.SimpleTake,        Attempts: 1,  TrueCoAtt: false, Swap: false, SameDayPenalty: 0)),
     ("FIXED     pre-ratio, att-tiebreak, 5 attempts", new Options(PostRatio: false, Sel: Selection.AttendanceTiebreak, Attempts: 5,  TrueCoAtt: false, Swap: false, SameDayPenalty: 0)),
     ("TIERED    pre-ratio, tiers (live until today)", new Options(PostRatio: false, Sel: Selection.Tiered,            Attempts: 5,  TrueCoAtt: false, Swap: false, SameDayPenalty: 0)),
-    ("CURRENT   post-ratio, tiers (live now)",        new Options(PostRatio: true,  Sel: Selection.Tiered,            Attempts: 5,  TrueCoAtt: false, Swap: false, SameDayPenalty: 0, ConvexCost: true)),
+    ("RATIO     post-ratio, tiers (until 2026-12)",   new Options(PostRatio: true,  Sel: Selection.Tiered,            Attempts: 5,  TrueCoAtt: false, Swap: false, SameDayPenalty: 0, ConvexCost: true)),
     ("C+COATT   + true co-attendance denominator",    new Options(PostRatio: true,  Sel: Selection.Tiered,            Attempts: 5,  TrueCoAtt: true,  Swap: false, SameDayPenalty: 0)),
     ("C+SWAP    + swap local search",                 new Options(PostRatio: true,  Sel: Selection.Tiered,            Attempts: 5,  TrueCoAtt: false, Swap: true,  SameDayPenalty: 0)),
     ("C+SAMEDAY + same-day repeat penalty",           new Options(PostRatio: true,  Sel: Selection.Tiered,            Attempts: 5,  TrueCoAtt: false, Swap: false, SameDayPenalty: 10)),
     ("C+COMBO   + exhaustive tied-tier subset",       new Options(PostRatio: true,  Sel: Selection.Tiered,            Attempts: 5,  TrueCoAtt: false, Swap: false, SameDayPenalty: 0, ConvexCost: true, ExhaustiveTier: true)),
     ("C+20      + 20 attempts",                       new Options(PostRatio: true,  Sel: Selection.Tiered,            Attempts: 20, TrueCoAtt: false, Swap: false, SameDayPenalty: 0)),
     ("BEST      co-att + swap + same-day + 20",       new Options(PostRatio: true,  Sel: Selection.Tiered,            Attempts: 20, TrueCoAtt: true,  Swap: true,  SameDayPenalty: 10, ConvexCost: true, ExhaustiveTier: true)),
+    ("LIVE      balance, tolerance, restarts (core)", null),
 };
 
 var agg = variants.ToDictionary(v => v.Name, _ => new Agg());
@@ -351,6 +325,9 @@ class Agg
 class Sim
 {
     readonly List<Guid> present;
+    readonly List<AssignmentHanchan> coreHistory;
+    readonly Dictionary<Guid, AssignmentMember> coreMembers;
+    readonly DateTime day;
     readonly Dictionary<Guid, int> att;
     readonly Dictionary<Guid, double> threeCounts;
     readonly Dictionary<string, int> meetings;
@@ -368,6 +345,9 @@ class Sim
     public Sim(List<Guid> present, List<Session> history, Dictionary<Guid, double> extraCounts, DateTime day)
     {
         this.present = present;
+        this.day = day;
+        coreHistory = history.Select(Export.ToCore).ToList();
+        coreMembers = extraCounts.ToDictionary(kv => kv.Key, kv => new AssignmentMember(kv.Value, 0, false));
         att = CountAttendance(history, present);
         threeCounts = CountThreePlayerAssignments(history, present, extraCounts);
         meetings = BuildMeetingMatrix(history, present);
@@ -390,8 +370,14 @@ class Sim
 
     // ─── The parameterized algorithm (mirrors TableAssignmentService.AssignTables) ───
 
-    public List<List<Guid>> Run(Options o)
+    /// <summary>null = the app's live algorithm; otherwise the parameterized pre-2026-12 copy.</summary>
+    public List<List<Guid>> Run(Options? o)
     {
+        // The history handed to a Sim is already filtered by the caller, so nothing here is
+        // "excluded" from the core's point of view.
+        if (o == null)
+            return TableAssignmentCore.Assign(present, coreHistory, coreMembers, null, day, false, Random.Shared);
+
         var idealThree = ComputeIdealThreeFairnessScore(o);
 
         List<List<Guid>>? best = null;
@@ -943,6 +929,263 @@ class Sim
 record ExportData(List<Member> Members, List<Session> Sessions);
 // ExtraThreePlayerTableCount is fractional: the organizer's start-of-round reset writes a decimal
 // head start there, so an int would fail to deserialise any export taken after a round change.
-record Member(Guid Id, string Name, string Email, double ExtraThreePlayerTableCount);
+record Member(Guid Id, string Name, string Email, double ExtraThreePlayerTableCount,
+    int HanchansBeforeRound = 0, bool LastHanchanWasThreePlayer = false);
 record Session(Guid Id, DateTime Date, TimeSpan? StartTime, List<Guid> PresentMemberIds, List<Table> Tables, bool IsFinalized, bool ExcludeFromOptimization);
 record Table(int TableNumber, List<Guid> PlayerIds);
+
+// ─── Bridge to the app's own algorithm (TableAssignmentCore, linked into this project) ───
+
+static class Export
+{
+    static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
+
+    public static (string Json, ExportData Data) Load(string path)
+    {
+        var raw = File.ReadAllText(path);
+        string json;
+        try
+        {
+            JsonDocument.Parse(raw);
+            json = raw;
+        }
+        catch (JsonException)
+        {
+            // The app's export download can be base64-encoded JSON
+            json = Encoding.UTF8.GetString(Convert.FromBase64String(raw.Trim()));
+        }
+        return (json, JsonSerializer.Deserialize<ExportData>(json, JsonOpts)!);
+    }
+
+    public static AssignmentHanchan ToCore(Session s) => new(
+        s.Id, s.Date, s.StartTime, s.PresentMemberIds,
+        s.Tables.Select(t => new AssignmentTable(t.PlayerIds, t.PlayerIds.Count)).ToList(),
+        s.IsFinalized, s.ExcludeFromOptimization);
+
+    public static Dictionary<Guid, AssignmentMember> ToCore(IEnumerable<Member> members) =>
+        members.ToDictionary(m => m.Id, m => new AssignmentMember(
+            m.ExtraThreePlayerTableCount, m.HanchansBeforeRound, m.LastHanchanWasThreePlayer));
+
+    /// <summary>One hanchan, generated as the app would with <paramref name="earlier"/> as everything stored so far.</summary>
+    public static List<List<Guid>> Assign(
+        Session s, Guid id, List<Session> earlier, Dictionary<Guid, AssignmentMember> members, Random rng) =>
+        TableAssignmentCore.Assign(
+            s.PresentMemberIds, earlier.Select(ToCore).ToList(), members,
+            id, s.Date, s.ExcludeFromOptimization, rng);
+
+    public static System.Text.Json.Nodes.JsonArray BuildTablesArray(List<List<Guid>> tables)
+    {
+        var tablesArr = new System.Text.Json.Nodes.JsonArray();
+        var tableNumber = 1;
+        foreach (var g in tables)
+        {
+            var ids = new System.Text.Json.Nodes.JsonArray();
+            foreach (var id in g) ids.Add(id.ToString());
+            tablesArr.Add(new System.Text.Json.Nodes.JsonObject
+            {
+                ["TableNumber"] = tableNumber++,
+                ["PlayerIds"] = ids,
+                ["PlayerCount"] = g.Count,
+                ["Score"] = null,
+                ["Scanned"] = false,
+            });
+        }
+        return tablesArr;
+    }
+}
+
+/// <summary>Season-level numbers for one round: how evenly the 3-player tables were shared, and how
+/// well meetings were spread. "off" = 3-player tables played minus the number at the club's average rate (see
+/// TableAssignmentCore.Standings); the rates are 3-player tables per attended hanchan.</summary>
+static class SeasonReport
+{
+    public record Stats(double Rms, double Max, double Min, double RateLoyal, double RateMiddle, double RateOccasional,
+        int NewcomerSeats, int TwiceInARow, int RepeatSeatings, int ThreePlus, int MaxMeet, int ThreeTableRepeats);
+
+    public static Stats Compute(List<Session> sessions, Dictionary<Guid, AssignmentMember> members)
+    {
+        var chronological = sessions
+            .OrderBy(s => s.Date.Date).ThenBy(s => s.StartTime ?? TimeSpan.Zero).ToList();
+        var counted = chronological.Where(s => !s.ExcludeFromOptimization).ToList();
+        var standings = TableAssignmentCore.Standings(counted.Select(Export.ToCore));
+        var off = standings.Values.Select(st => st.ThreeTables - st.Expected).ToList();
+
+        double Rate(int lo, int hi)
+        {
+            var g = standings.Values.Where(st => st.Attended >= lo && st.Attended <= hi).ToList();
+            return g.Sum(st => st.Attended) == 0 ? 0 : (double)g.Sum(st => st.ThreeTables) / g.Sum(st => st.Attended);
+        }
+
+        var played = members.ToDictionary(kv => kv.Key, kv => kv.Value.HanchansBeforeRound);
+        var lastWasThree = members.ToDictionary(kv => kv.Key, kv => kv.Value.LastHanchanWasThreePlayer);
+        var meet = new Dictionary<(Guid, Guid), int>();
+        int newcomerSeats = 0, twice = 0, threeTableRepeats = 0;
+        foreach (var s in chronological)
+        {
+            if (s.ExcludeFromOptimization)
+            {
+                // Not part of the competition, but a free-play hanchan still counts towards
+                // "played two hanchans" — the same rule the algorithm applies.
+                foreach (var id in s.PresentMemberIds)
+                    played[id] = played.GetValueOrDefault(id) + 1;
+                continue;
+            }
+            var atThree = s.Tables.Where(t => t.PlayerIds.Count == 3).SelectMany(t => t.PlayerIds).ToHashSet();
+            foreach (var id in atThree)
+            {
+                if (played.GetValueOrDefault(id) < 2) newcomerSeats++;
+                if (lastWasThree.GetValueOrDefault(id)) twice++;
+            }
+            foreach (var id in s.PresentMemberIds)
+            {
+                played[id] = played.GetValueOrDefault(id) + 1;
+                lastWasThree[id] = atThree.Contains(id);
+            }
+            foreach (var t in s.Tables)
+                for (int i = 0; i < t.PlayerIds.Count; i++)
+                    for (int j = i + 1; j < t.PlayerIds.Count; j++)
+                    {
+                        var (a, b) = (t.PlayerIds[i], t.PlayerIds[j]);
+                        var k = a.CompareTo(b) < 0 ? (a, b) : (b, a);
+                        if (t.PlayerIds.Count == 3 && meet.GetValueOrDefault(k) > 0) threeTableRepeats++;
+                        meet[k] = meet.GetValueOrDefault(k) + 1;
+                    }
+        }
+
+        return new Stats(
+            Math.Sqrt(off.Sum(x => x * x) / Math.Max(1, off.Count)), off.DefaultIfEmpty().Max(), off.DefaultIfEmpty().Min(),
+            Rate(12, int.MaxValue), Rate(5, 11), Rate(1, 4),
+            newcomerSeats, twice,
+            meet.Values.Sum(v => v - 1), meet.Values.Count(v => v >= 3), meet.Values.DefaultIfEmpty().Max(), threeTableRepeats);
+    }
+
+    public static string Describe(List<Session> sessions, Dictionary<Guid, AssignmentMember> members) =>
+        Describe(new[] { Compute(sessions, members) });
+
+    /// <summary>Averaged over several runs. <paramref name="fairnessOnly"/> for several rounds taken
+    /// together: meetings start afresh every round, so adding them up across rounds says nothing.</summary>
+    public static string Describe(IReadOnlyCollection<Stats> runs, bool fairnessOnly = false)
+    {
+        var text = $"off club average: typical {runs.Average(x => x.Rms):F2}, " +
+                   $"worst {runs.Average(x => x.Max):+0.00;-0.00} / {runs.Average(x => x.Min):+0.00;-0.00}";
+        if (fairnessOnly)
+            return text;
+        return text +
+               $" | rate 12+ / 5-11 / 1-4 hanchans: {runs.Average(x => x.RateLoyal):P1} / {runs.Average(x => x.RateMiddle):P1} / {runs.Average(x => x.RateOccasional):P1}" +
+               $" | newcomer 3-seats {runs.Average(x => x.NewcomerSeats):0.#}, twice in a row {runs.Average(x => x.TwiceInARow):0.#}" +
+               $" | repeat pairings {runs.Average(x => x.RepeatSeatings):0.#} (at 3-tables {runs.Average(x => x.ThreeTableRepeats):0.#}), " +
+               $"pairs 3+ {runs.Average(x => x.ThreePlus):0.#}, max {runs.Average(x => x.MaxMeet):0.#}";
+    }
+}
+
+/// <summary>
+/// `--chain outDir runs round1.json round2.json ...` — replays consecutive rounds the way the app
+/// would have run them: every non-excluded hanchan regenerated walk-forward by the live algorithm,
+/// and between rounds the app's own start-of-round carry-over (TableAssignmentCore.ComputeCarryOver)
+/// written onto the next round's members. Each run writes one importable file per round
+/// ("<round> regenerated run<N>.json", scores cleared, the round name suffixed so the loaded file
+/// is recognisable in the app).
+/// </summary>
+static class Chain
+{
+    public static void Run(string outDir, int runs, List<string> files)
+    {
+        Directory.CreateDirectory(outDir);
+        // Keyed by round name, plus "" for all rounds together.
+        var played = new Dictionary<string, List<SeasonReport.Stats>>();
+        var regenerated = new Dictionary<string, List<SeasonReport.Stats>>();
+        void Record(string key, SeasonReport.Stats asPlayed, SeasonReport.Stats asRegenerated)
+        {
+            if (!played.ContainsKey(key)) { played[key] = new(); regenerated[key] = new(); }
+            played[key].Add(asPlayed);
+            regenerated[key].Add(asRegenerated);
+        }
+
+        for (int run = 1; run <= runs; run++)
+        {
+            var allPlayed = new List<Session>();
+            var allRegenerated = new List<Session>();
+            Dictionary<Guid, AssignmentMember>? firstMembers = null;
+            // Seeded, so a run can be reproduced.
+            var rng = new Random(1000 + run);
+            Dictionary<Guid, RoundCarryOver>? carry = null;
+            Console.WriteLine($"\n=== run {run} ===");
+
+            foreach (var file in files)
+            {
+                var (json, data) = Export.Load(file);
+                var doc = System.Text.Json.Nodes.JsonNode.Parse(json)!;
+                var originalMembers = Export.ToCore(data.Members);
+                var members = new Dictionary<Guid, AssignmentMember>(originalMembers);
+
+                if (carry != null)
+                    foreach (var node in (System.Text.Json.Nodes.JsonArray)doc["Members"]!)
+                    {
+                        var id = Guid.Parse((string)node!["Id"]!);
+                        if (!carry.TryGetValue(id, out var c))
+                            continue; // joined during this round: nothing to carry
+                        members[id] = new AssignmentMember(c.Value, c.HanchansBeforeRound, c.LastHanchanWasThreePlayer);
+                        node["ExtraThreePlayerTableCount"] = c.Value;
+                        node["HanchansBeforeRound"] = c.HanchansBeforeRound;
+                        node["LastHanchanWasThreePlayer"] = c.LastHanchanWasThreePlayer;
+                    }
+
+                var ordered = data.Sessions
+                    .OrderBy(s => s.Date.Date).ThenBy(s => s.StartTime ?? TimeSpan.Zero).ToList();
+                var sessionsNode = (System.Text.Json.Nodes.JsonArray)doc["Sessions"]!;
+                var working = new List<Session>();
+                foreach (var s in ordered)
+                {
+                    if (s.ExcludeFromOptimization || s.PresentMemberIds.Count < 3)
+                    {
+                        working.Add(s);
+                        continue;
+                    }
+                    var tables = Export.Assign(s, s.Id, working, members, rng);
+                    working.Add(s with { Tables = tables.Select((g, i) => new Table(i + 1, g)).ToList() });
+                    sessionsNode.First(n => Guid.Parse((string)n!["Id"]!) == s.Id)!["Tables"] = Export.BuildTablesArray(tables);
+                }
+
+                var period = (string?)doc["Settings"]?["CompetitionPeriod"] ?? Path.GetFileNameWithoutExtension(file);
+                if (doc["Settings"] != null)
+                    doc["Settings"]!["CompetitionPeriod"] = $"{period} sim {run}";
+                doc["ExportDate"] = DateTime.Now.ToString("o");
+                var outPath = Path.Combine(outDir, $"{period} regenerated run{run}.json");
+                File.WriteAllText(outPath, doc.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+
+                Console.WriteLine($"{period} -> {outPath}");
+                var (statsPlayed, statsRegenerated) = (SeasonReport.Compute(ordered, originalMembers), SeasonReport.Compute(working, members));
+                Record(period, statsPlayed, statsRegenerated);
+                Console.WriteLine("  as played:   " + SeasonReport.Describe(new[] { statsPlayed }));
+                Console.WriteLine("  regenerated: " + SeasonReport.Describe(new[] { statsRegenerated }));
+                firstMembers ??= originalMembers;
+                allPlayed.AddRange(ordered);
+                allRegenerated.AddRange(working);
+
+                carry = TableAssignmentCore.ComputeCarryOver(members, working.Select(Export.ToCore).ToList());
+            }
+
+            // A single round is not expected to look even on its own: it also pays back what the
+            // previous round left open. The rounds taken together are what the carry-over is for.
+            if (files.Count > 1 && firstMembers != null)
+            {
+                var (statsPlayed, statsRegenerated) = (SeasonReport.Compute(allPlayed, firstMembers), SeasonReport.Compute(allRegenerated, firstMembers));
+                Record("", statsPlayed, statsRegenerated);
+                Console.WriteLine("all rounds together");
+                Console.WriteLine("  as played:   " + SeasonReport.Describe(new[] { statsPlayed }, fairnessOnly: true));
+                Console.WriteLine("  regenerated: " + SeasonReport.Describe(new[] { statsRegenerated }, fairnessOnly: true));
+            }
+        }
+
+        if (runs > 1)
+        {
+            Console.WriteLine($"\n=== average of {runs} runs ===");
+            foreach (var key in played.Keys)
+            {
+                Console.WriteLine(key == "" ? "all rounds together" : key);
+                Console.WriteLine("  as played:   " + SeasonReport.Describe(played[key], fairnessOnly: key == ""));
+                Console.WriteLine("  regenerated: " + SeasonReport.Describe(regenerated[key], fairnessOnly: key == ""));
+            }
+        }
+    }
+}

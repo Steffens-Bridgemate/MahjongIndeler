@@ -88,23 +88,34 @@
                         @Lang.Get("StartNewRoundExplainThree")
                         @if (newRoundPlan != null)
                         {
-                            @if (newRoundPlan.Nudged.Count == 0)
+                            @if (newRoundPlan.Ahead.Count == 0 && newRoundPlan.Behind.Count == 0)
                             {
                                 <div class="text-muted">@Lang.Get("StartNewRoundNoThreeCarryOver")</div>
                             }
                             else
                             {
-                                <div class="mt-1">
-                                    @foreach (var carry in newRoundPlan.Nudged)
-                                    {
-                                        @* Names only. The carried value is a fractional nudge; showing
-                                           it would only puzzle the reader. Detail sits in the tooltip. *@
-                                        <span class="badge bg-warning text-dark me-1 mb-1"
-                                              title="@($"{Math.Round(carry.ThreeCount):0} / {carry.SessionsAttended}")">
-                                            @carry.Name
-                                        </span>
-                                    }
-                                </div>
+                                @* Names only; the carried value is a fraction of a table and sits in
+                                   the tooltip, next to the tables / hanchans it was derived from. *@
+                                @if (newRoundPlan.Ahead.Count > 0)
+                                {
+                                    <div class="mt-1">
+                                        <span class="me-1">@Lang.Get("StartNewRoundThreeAhead")</span>
+                                        @foreach (var carry in newRoundPlan.Ahead)
+                                        {
+                                            <span class="badge bg-warning text-dark me-1 mb-1" title="@CarryTooltip(carry)">@carry.Name</span>
+                                        }
+                                    </div>
+                                }
+                                @if (newRoundPlan.Behind.Count > 0)
+                                {
+                                    <div class="mt-1">
+                                        <span class="me-1">@Lang.Get("StartNewRoundThreeBehind")</span>
+                                        @foreach (var carry in newRoundPlan.Behind)
+                                        {
+                                            <span class="badge bg-light text-dark border me-1 mb-1" title="@CarryTooltip(carry)">@carry.Name</span>
+                                        }
+                                    </div>
+                                }
                             }
                         }
                     </li>
@@ -725,6 +736,9 @@
     private string newRoundName = "";
     private string? newRoundBackupFile;
     private NewRoundPlan? newRoundPlan;
+
+    private static string CarryTooltip(ThreePlayerCarryOver carry) =>
+        $"{carry.ThreeTables} / {carry.SessionsAttended}  →  {carry.Value:+0.0;-0.0;0}";
 
     // Colour-from-image eyedropper (reference image is transient — never persisted).
     private const int PickerMaxDim = 900;

@@ -5,4 +5,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- The app's own assignment algorithm, compiled in as-is: the bench must run the code the
+         organizer app runs, not a copy of it. The file has no app dependencies for this reason. -->
+    <Compile Include="..\Tsump\Services\TableAssignmentCore.cs" Link="TableAssignmentCore.cs" />
+  </ItemGroup>
 </Project>

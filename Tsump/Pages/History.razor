@@ -116,7 +116,7 @@ else
         @if (showPctHelp)
         {
             <div class="alert alert-info alert-dismissible py-2 small">
-                @Lang.Get("ThreePctExplain")
+                @Lang.Get("ThreeBalanceExplain")
                 <button type="button" class="btn-close" @onclick="() => showPctHelp = false"></button>
             </div>
         }
@@ -134,9 +134,18 @@ else
                     </th>
                     <th style="cursor:pointer;" @onclick='() => SetSort("threepct")'>
                         % @SortIndicator("threepct")
+                    </th>
+                    <th style="cursor:pointer;" @onclick='() => SetSort("fair")'>
+                        @Lang.Get("ThreeExpected") @SortIndicator("fair")
+                    </th>
+                    <th style="cursor:pointer;" @onclick='() => SetSort("carried")'>
+                        @Lang.Get("ThreeCarriedOver") @SortIndicator("carried")
+                    </th>
+                    <th style="cursor:pointer;" @onclick='() => SetSort("balance")'>
+                        @Lang.Get("ThreeBalance") @SortIndicator("balance")
                         @* stopPropagation so opening the explainer doesn't also re-sort the table. *@
                         <i class="bi bi-question-circle ms-1" style="cursor:pointer;"
-                           title="@Lang.Get("ThreePctExplainTitle")"
+                           title="@Lang.Get("ThreeBalanceExplainTitle")"
                            @onclick:stopPropagation="true"
                            @onclick="() => showPctHelp = !showPctHelp"></i>
                     </th>
@@ -151,11 +160,14 @@ else
                     <tr>
                         <td>@stat.Name</td>
                         <td>@stat.SessionsAttended</td>
-                        @* Whole tables only — the fractional head start is an internal nudge, and
-                           "2,2 tables" would read as a bug to anyone looking at this page. The
-                           sorting and the percentage still run on the exact value. *@
-                        <td>@Whole(stat.ThreePlayerCount)</td>
+                        @* Tables actually played and their plain percentage; what was carried in
+                           from the previous round has its own column, so no count here is ever a
+                           fraction. Balance is the figure the assignment ranks on: lowest goes first. *@
+                        <td>@stat.ThreePlayerCount</td>
                         <td>@(stat.SessionsAttended > 0 ? Whole(100.0 * stat.ThreePlayerCount / stat.SessionsAttended) : "")</td>
+                        <td>@stat.Expected.ToString("0.0")</td>
+                        <td>@(stat.Carried == 0 ? "" : Signed(stat.Carried))</td>
+                        <td>@Signed(stat.Balance)</td>
                         <td>@stat.FourPlayerCount</td>
                     </tr>
                 }
@@ -191,6 +203,9 @@ else
         "sessions" => descending ? source.OrderByDescending(s => s.SessionsAttended) : source.OrderBy(s => s.SessionsAttended),
         "three"    => descending ? source.OrderByDescending(s => s.ThreePlayerCount)  : source.OrderBy(s => s.ThreePlayerCount),
         "threepct" => descending ? source.OrderByDescending(s => ThreePercentage(s))  : source.OrderBy(s => ThreePercentage(s)),
+        "fair"     => descending ? source.OrderByDescending(s => s.Expected)         : source.OrderBy(s => s.Expected),
+        "carried"  => descending ? source.OrderByDescending(s => s.Carried)           : source.OrderBy(s => s.Carried),
+        "balance"  => descending ? source.OrderByDescending(s => s.Balance)           : source.OrderBy(s => s.Balance),
         "four"     => descending ? source.OrderByDescending(s => s.FourPlayerCount)   : source.OrderBy(s => s.FourPlayerCount),
         _          => descending ? source.OrderByDescending(s => s.Name)              : source.OrderBy(s => s.Name),
     };
@@ -200,14 +215,23 @@ else
         "sessions" => descending ? source.ThenByDescending(s => s.SessionsAttended) : source.ThenBy(s => s.SessionsAttended),
         "three"    => descending ? source.ThenByDescending(s => s.ThreePlayerCount)  : source.ThenBy(s => s.ThreePlayerCount),
         "threepct" => descending ? source.ThenByDescending(s => ThreePercentage(s))  : source.ThenBy(s => ThreePercentage(s)),
+        "fair"     => descending ? source.ThenByDescending(s => s.Expected)         : source.ThenBy(s => s.Expected),
+        "carried"  => descending ? source.ThenByDescending(s => s.Carried)           : source.ThenBy(s => s.Carried),
+        "balance"  => descending ? source.ThenByDescending(s => s.Balance)           : source.ThenBy(s => s.Balance),
         "four"     => descending ? source.ThenByDescending(s => s.FourPlayerCount)   : source.ThenBy(s => s.FourPlayerCount),
         _          => descending ? source.ThenByDescending(s => s.Name)              : source.ThenBy(s => s.Name),
     };
 
-    /// <summary>Rounds to a whole number for display. Via int, because Math.Round leaves a small
-    /// negative head start as -0.0, which formats as the nonsensical "-0".</summary>
     private static string Whole(double value) =>
         ((int)Math.Round(value, MidpointRounding.AwayFromZero)).ToString();
+
+    /// <summary>One decimal with an explicit sign. Rounded first, because a tiny negative value
+    /// would otherwise format as the nonsensical "-0.0".</summary>
+    private static string Signed(double value)
+    {
+        var rounded = Math.Round(value, 1, MidpointRounding.AwayFromZero);
+        return rounded == 0 ? 0.0.ToString("0.0") : rounded.ToString("+0.0;-0.0");
+    }
 
     private static double ThreePercentage(PlayerStat s) =>
         s.SessionsAttended > 0 ? (double)s.ThreePlayerCount / s.SessionsAttended : 0;
@@ -272,9 +296,17 @@ else
             stats[member.Id] = new PlayerStat
             {
                 Name = member.Name,
-                ThreePlayerCount = member.ExtraThreePlayerTableCount
+                Carried = member.ExtraThreePlayerTableCount
             };
         }
+
+        // The expected number comes from the assignment algorithm's own tally, so this page shows
+        // exactly the balance the next assignment will rank on.
+        var standings = TableAssignmentCore.Standings(
+            sessions.Where(s => !s.ExcludeFromOptimization).Select(TableAssignmentService.ToCore));
+        foreach (var (id, standing) in standings)
+            if (stats.TryGetValue(id, out var stat))
+                stat.Expected = standing.Expected;
 
         foreach (var session in sessions.Where(s => !s.ExcludeFromOptimization))
         {
@@ -329,9 +361,12 @@ else
     {
         public string Name { get; set; } = "";
         public int SessionsAttended { get; set; }
-        // Fractional: seeded from Member.ExtraThreePlayerTableCount, which the start-of-round
-        // reset writes as a decimal head start.
-        public double ThreePlayerCount { get; set; }
+        public int ThreePlayerCount { get; set; }
         public int FourPlayerCount { get; set; }
+        /// <summary>The player's even share of the 3-player seats on the evenings they played.</summary>
+        public double Expected { get; set; }
+        /// <summary>Head start from the previous round (Member.ExtraThreePlayerTableCount).</summary>
+        public double Carried { get; set; }
+        public double Balance => ThreePlayerCount + Carried - Expected;
     }
 }

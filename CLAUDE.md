@@ -14,7 +14,7 @@ The paired scoring app lives in the [MahjongScoring](https://github.com/Steffens
 |---|---|---|
 | `Tsump` | Blazor WASM | The organizer app — members, weekly sessions, tournaments |
 | `Tsump.Shared` | Razor Class Library | Models, codec, `ScoreTable`, `QrCodeModal`, `QrCodeRenderer`, `LanguageService`. Consumed by `Tsump` directly and by MahjongScoring via git submodule |
-| `Simulation` | Console | Offline table-assignment test bench (not deployed): walk-forward replay of a real export across algorithm variants, and `--regen` to rewrite an export's assignments with the live algorithm (see [docs/domain.md](docs/domain.md#table-assignment-weekly)) |
+| `Simulation` | Console | Offline table-assignment test bench (not deployed). Compiles the app's own [TableAssignmentCore.cs](Tsump/Services/TableAssignmentCore.cs) as a linked file, so it runs the live algorithm, not a copy: walk-forward replay of a real export, `--regen` to rewrite an export's assignments, `--chain` to replay consecutive rounds with the carry-over between them (see [docs/domain.md](docs/domain.md#table-assignment-weekly)) |
 | `Tsump.Scoring` (in this tree) | — | Build-output / IDE-restored stub only. **Source lives in the MahjongScoring repo.** Don't edit files here |
 
 ## Two-repo relationship & deploy dance

@@ -330,7 +330,11 @@ else
             JoinedDate = member.JoinedDate,
             IsActive = member.IsActive,
             LeagueId = member.LeagueId,
-            ExtraThreePlayerTableCount = member.ExtraThreePlayerTableCount
+            ExtraThreePlayerTableCount = member.ExtraThreePlayerTableCount,
+            // Not on the form, but this copy is what gets saved — dropping them here would
+            // silently wipe what the start-of-round reset carried over.
+            HanchansBeforeRound = member.HanchansBeforeRound,
+            LastHanchanWasThreePlayer = member.LastHanchanWasThreePlayer
         };
         isEditing = true;
         showForm = true;
