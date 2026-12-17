@@ -230,9 +230,13 @@ public static class TableAssignmentCore
             var member = members.GetValueOrDefault(id);
             var standing = standings.GetValueOrDefault(id);
             attendance[i] = standing?.Attended ?? 0;
+            // A free-play evening stands outside the competition: it adds nothing to the balance, so
+            // it must not collect on it either. With the history filtered out, the carried value
+            // would otherwise be all that is left to rank on, and the same few players would be
+            // first in line on every free-play evening until the next round.
+            var carried = currentDateExcluded ? 0 : member?.ExtraThreePlayerTableCount ?? 0;
             // Tonight's own hanchan adds the same to everyone present, so it drops out of the ranking.
-            balance[i] = (standing?.ThreeTables ?? 0) + (member?.ExtraThreePlayerTableCount ?? 0)
-                         - (standing?.Expected ?? 0);
+            balance[i] = (standing?.ThreeTables ?? 0) + carried - (standing?.Expected ?? 0);
             // Counted over every hanchan, free-play evenings included: the exemption is about
             // being new to the club, not about what the optimizer happens to look at.
             var played = (member?.HanchansBeforeRound ?? 0)
